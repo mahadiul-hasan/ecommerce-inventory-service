@@ -67,8 +67,30 @@ export interface MovementFilter {
   storeId?: string;
   productId?: string;
   variantId?: string | null;
+  type?: StockMovementType;
   limit: number;
   offset: number;
+}
+
+export interface StockListFilter {
+  /** Substring match on productId (no SKU is stored in this service). */
+  search?: string;
+  onlyLowStock?: boolean;
+}
+
+export interface ReserveManyInput {
+  orderId: string;
+  items: Array<StockKey & { quantity: number }>;
+  ttlMs: number;
+  /** Replay with the same key returns the original reservations. */
+  idempotencyKey?: string | null;
+  actorId: string;
+}
+
+export interface ReserveManyResult {
+  reservations: Reservation[];
+  /** True when an idempotency-key replay returned existing reservations. */
+  replayed: boolean;
 }
 
 export interface StockChangeResult {
@@ -84,7 +106,13 @@ export interface ReservationResult {
 export interface InventoryStore {
   createStockItem(input: CreateStockInput, now: Date): Promise<StockItem>;
   getStock(key: StockKey): Promise<StockItem | null>;
-  listStockByStore(storeId: string, limit: number, offset: number): Promise<StockItem[]>;
+  listStockByStore(
+    storeId: string,
+    limit: number,
+    offset: number,
+    filter?: StockListFilter,
+  ): Promise<StockItem[]>;
+  countStockByStore(storeId: string, filter?: StockListFilter): Promise<number>;
   /** Items at/below their low-stock threshold, optionally for one store. */
   listLowStock(storeId?: string): Promise<StockItem[]>;
   setLowStockThreshold(
@@ -109,9 +137,37 @@ export interface InventoryStore {
     now: Date,
   ): Promise<ReservationResult>;
   getReservation(reservationId: string): Promise<Reservation | null>;
+  /**
+   * All-or-nothing multi-item reserve for one order: if any item cannot
+   * be fully reserved, nothing is reserved. Idempotent on
+   * idempotencyKey when provided.
+   */
+  reserveMany(input: ReserveManyInput, now: Date): Promise<ReserveManyResult>;
+  listReservationsByOrder(orderId: string): Promise<Reservation[]>;
+  /**
+   * Release every active reservation for an order (order cancellation).
+   * Idempotent: unknown order / already-released reservations return [].
+   */
+  releaseReservationsByOrder(
+    orderId: string,
+    reason: string,
+    actorId: string,
+    now: Date,
+  ): Promise<Reservation[]>;
+  /**
+   * Confirm every active reservation for an order. Idempotent when all
+   * are already confirmed; throws RESERVATION_NOT_FOUND for an unknown
+   * order and RESERVATION_NOT_ACTIVE if any was released/expired.
+   */
+  confirmReservationsByOrder(
+    orderId: string,
+    actorId: string,
+    now: Date,
+  ): Promise<Reservation[]>;
   /** Auto-release every active reservation past its expiry. Returns count. */
   expireReservations(now: Date): Promise<number>;
   listMovements(filter: MovementFilter): Promise<StockMovement[]>;
+  countMovements(filter: MovementFilter): Promise<number>;
   ping(): Promise<void>;
   close(): Promise<void>;
 }
@@ -186,8 +242,20 @@ export class InMemoryInventoryStore implements InventoryStore {
   private readonly stockByKey = new Map<string, StockItem>();
   private readonly reservations = new Map<string, Reservation>();
   private readonly movements: StockMovement[] = [];
+  private readonly reservationIdsByIdempotencyKey = new Map<string, string[]>();
   /** Events that Postgres mode would write to the outbox. */
   readonly events: DomainEvent[] = [];
+
+  /**
+   * In in-memory mode there is no outbox table, so domain events are
+   * handed to this callback for direct publishing (events/publisher).
+   */
+  constructor(private readonly onEvent?: (event: DomainEvent) => void) {}
+
+  private emit(event: DomainEvent): void {
+    this.events.push(event);
+    this.onEvent?.(event);
+  }
 
   private requireStock(key: StockKey): StockItem {
     const item = this.stockByKey.get(stockKeyId(key));
@@ -209,7 +277,7 @@ export class InMemoryInventoryStore implements InventoryStore {
     this.movements.push(movement);
     this.stockByKey.set(stockKeyId(after), { ...after });
     const low = lowStockEvent(before, after);
-    if (low) this.events.push(low);
+    if (low) this.emit(low);
     return movement;
   }
 
@@ -243,12 +311,27 @@ export class InMemoryInventoryStore implements InventoryStore {
     return item ? { ...item } : null;
   }
 
-  async listStockByStore(storeId: string, limit: number, offset: number): Promise<StockItem[]> {
+  private filterStock(storeId: string, filter?: StockListFilter): StockItem[] {
     return [...this.stockByKey.values()]
       .filter((i) => i.storeId === storeId)
-      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-      .slice(Math.max(offset, 0), Math.max(offset, 0) + Math.min(limit, 50))
+      .filter((i) => !filter?.search || i.productId.includes(filter.search))
+      .filter((i) => !filter?.onlyLowStock || isLowStock(i))
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  }
+
+  async listStockByStore(
+    storeId: string,
+    limit: number,
+    offset: number,
+    filter?: StockListFilter,
+  ): Promise<StockItem[]> {
+    return this.filterStock(storeId, filter)
+      .slice(Math.max(offset, 0), Math.max(offset, 0) + Math.min(limit, 100))
       .map((i) => ({ ...i }));
+  }
+
+  async countStockByStore(storeId: string, filter?: StockListFilter): Promise<number> {
+    return this.filterStock(storeId, filter).length;
   }
 
   async listLowStock(storeId?: string): Promise<StockItem[]> {
@@ -285,6 +368,11 @@ export class InMemoryInventoryStore implements InventoryStore {
   }
 
   async reserve(input: ReserveInput, now: Date): Promise<ReservationResult> {
+    return this.doReserve(input, now);
+  }
+
+  /** Synchronous guard + mutation: atomic within this process. */
+  private doReserve(input: ReserveInput, now: Date): ReservationResult {
     assertValidQuantity(input.quantity);
     const before = this.requireStock(input);
     // Guard + mutation in one synchronous section: cannot oversell.
@@ -304,7 +392,7 @@ export class InMemoryInventoryStore implements InventoryStore {
     };
     this.reservations.set(reservation.id, reservation);
     this.record(before, after, "reserve", input.quantity, "reservation_created", input.actorId, reservation.id, now);
-    this.events.push({
+    this.emit({
       type: "stock.reserved",
       aggregateId: after.id,
       payload: {
@@ -339,12 +427,13 @@ export class InMemoryInventoryStore implements InventoryStore {
     const updated: Reservation = { ...reservation, status, updatedAt: now };
     this.reservations.set(reservation.id, updated);
     this.record(before, after, "release", reservation.quantity, reason, actorId, reservation.id, now);
-    this.events.push({
+    this.emit({
       type: "stock.released",
       aggregateId: after.id,
       payload: {
         ...stockEventPayload(after),
         reservationId: reservation.id,
+        orderId: reservation.orderId,
         quantity: reservation.quantity,
         reason,
       },
@@ -393,7 +482,7 @@ export class InMemoryInventoryStore implements InventoryStore {
     const updated: Reservation = { ...reservation, status: "confirmed", updatedAt: now };
     this.reservations.set(reservation.id, updated);
     this.record(before, after, "confirm", reservation.quantity, "reservation_confirmed", actorId, reservation.id, now);
-    this.events.push({
+    this.emit({
       type: "stock.confirmed",
       aggregateId: after.id,
       payload: {
@@ -411,6 +500,141 @@ export class InMemoryInventoryStore implements InventoryStore {
     return reservation ? { ...reservation } : null;
   }
 
+  async reserveMany(input: ReserveManyInput, now: Date): Promise<ReserveManyResult> {
+    if (input.items.length === 0) {
+      throw new InventoryError("INVALID_QUANTITY", "At least one item is required");
+    }
+    if (input.idempotencyKey) {
+      const existingIds = this.reservationIdsByIdempotencyKey.get(input.idempotencyKey);
+      if (existingIds && existingIds.length > 0) {
+        const existing = existingIds
+          .map((id) => this.reservations.get(id))
+          .filter((r): r is Reservation => r !== undefined);
+        if (existing.some((r) => r.orderId !== input.orderId)) {
+          throw new InventoryError(
+            "RESERVATION_NOT_ACTIVE",
+            "Idempotency key was already used for a different order",
+          );
+        }
+        return { reservations: existing.map((r) => ({ ...r })), replayed: true };
+      }
+    }
+    // Aggregate duplicate lines for the same stock item, then validate
+    // EVERY line before mutating anything: all-or-nothing, and the whole
+    // method is one synchronous section so it cannot interleave/oversell.
+    const aggregated = new Map<string, StockKey & { quantity: number }>();
+    for (const item of input.items) {
+      assertValidQuantity(item.quantity);
+      const key = stockKeyId(item);
+      const prev = aggregated.get(key);
+      if (prev) prev.quantity += item.quantity;
+      else aggregated.set(key, { ...item, variantId: item.variantId ?? null });
+    }
+    for (const item of aggregated.values()) {
+      const stock = this.requireStock(item);
+      if (availableOf(stock) < item.quantity) {
+        throw new InventoryError(
+          "INSUFFICIENT_STOCK",
+          `Requested ${item.quantity} of product ${item.productId} but only ` +
+            `${availableOf(stock)} available in store ${item.storeId}`,
+        );
+      }
+    }
+    const reservations: Reservation[] = [];
+    for (const item of aggregated.values()) {
+      const { reservation } = this.doReserve(
+        { ...item, orderId: input.orderId, ttlMs: input.ttlMs, actorId: input.actorId },
+        now,
+      );
+      reservations.push(reservation);
+    }
+    if (input.idempotencyKey) {
+      this.reservationIdsByIdempotencyKey.set(
+        input.idempotencyKey,
+        reservations.map((r) => r.id),
+      );
+    }
+    return { reservations, replayed: false };
+  }
+
+  async listReservationsByOrder(orderId: string): Promise<Reservation[]> {
+    return [...this.reservations.values()]
+      .filter((r) => r.orderId === orderId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .map((r) => ({ ...r }));
+  }
+
+  async releaseReservationsByOrder(
+    orderId: string,
+    reason: string,
+    actorId: string,
+    now: Date,
+  ): Promise<Reservation[]> {
+    const released: Reservation[] = [];
+    for (const reservation of [...this.reservations.values()]) {
+      if (reservation.orderId !== orderId || reservation.status !== "active") continue;
+      // Idempotent by design: unknown orders and already-released or
+      // confirmed reservations are simply skipped (cancel consumer).
+      const expired = isReservationExpired(reservation, now);
+      const result = this.releaseInternal(
+        reservation,
+        expired ? "expired" : "released",
+        expired ? "reservation_expired" : reason,
+        actorId,
+        now,
+      );
+      released.push(result.reservation);
+    }
+    return released;
+  }
+
+  async confirmReservationsByOrder(
+    orderId: string,
+    actorId: string,
+    now: Date,
+  ): Promise<Reservation[]> {
+    const all = [...this.reservations.values()].filter((r) => r.orderId === orderId);
+    if (all.length === 0) {
+      throw new InventoryError("RESERVATION_NOT_FOUND", "No reservations for this order");
+    }
+    if (all.every((r) => r.status === "confirmed")) {
+      return all.map((r) => ({ ...r })); // idempotent replay
+    }
+    const blocked = all.find((r) => r.status === "released" || r.status === "expired");
+    if (blocked) {
+      throw new InventoryError(
+        "RESERVATION_NOT_ACTIVE",
+        `Reservation is ${blocked.status}, cannot confirm`,
+      );
+    }
+    // Pre-scan expiry so a confirm never half-applies: expired holds are
+    // auto-released (domain semantics) and the call fails before any
+    // other reservation is confirmed.
+    const expiredActive = all.filter(
+      (r) => r.status === "active" && isReservationExpired(r, now),
+    );
+    if (expiredActive.length > 0) {
+      for (const reservation of expiredActive) {
+        this.releaseInternal(reservation, "expired", "reservation_expired", actorId, now);
+      }
+      throw new InventoryError(
+        "RESERVATION_EXPIRED",
+        "Reservation already expired and was auto-released",
+      );
+    }
+    const confirmed: Reservation[] = [];
+    for (const reservation of all) {
+      if (reservation.status === "confirmed") {
+        confirmed.push({ ...reservation });
+        continue;
+      }
+      // confirmReservation re-checks expiry (auto-releases + throws).
+      const result = await this.confirmReservation(reservation.id, actorId, now);
+      confirmed.push(result.reservation);
+    }
+    return confirmed;
+  }
+
   async expireReservations(now: Date): Promise<number> {
     let expired = 0;
     for (const reservation of [...this.reservations.values()]) {
@@ -422,16 +646,24 @@ export class InMemoryInventoryStore implements InventoryStore {
     return expired;
   }
 
+  private filterMovements(filter: MovementFilter): StockMovement[] {
+    return this.movements.filter(
+      (m) =>
+        (filter.storeId === undefined || m.storeId === filter.storeId) &&
+        (filter.productId === undefined || m.productId === filter.productId) &&
+        (filter.variantId === undefined || m.variantId === filter.variantId) &&
+        (filter.type === undefined || m.type === filter.type),
+    );
+  }
+
   async listMovements(filter: MovementFilter): Promise<StockMovement[]> {
-    return this.movements
-      .filter(
-        (m) =>
-          (filter.storeId === undefined || m.storeId === filter.storeId) &&
-          (filter.productId === undefined || m.productId === filter.productId) &&
-          (filter.variantId === undefined || m.variantId === filter.variantId),
-      )
-      .slice(Math.max(filter.offset, 0), Math.max(filter.offset, 0) + Math.min(filter.limit, 50))
+    return this.filterMovements(filter)
+      .slice(Math.max(filter.offset, 0), Math.max(filter.offset, 0) + Math.min(filter.limit, 100))
       .map((m) => ({ ...m }));
+  }
+
+  async countMovements(filter: MovementFilter): Promise<number> {
+    return this.filterMovements(filter).length;
   }
 
   async ping(): Promise<void> {

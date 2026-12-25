@@ -47,9 +47,36 @@ npm test               # unit tests (node:test via tsx)
 npm run typecheck
 ```
 
-Ports: health `8087` (`HEALTH_PORT`), gRPC `50057` (`GRPC_PORT`, planned —
-contracts land in the master repo; the HTTP server serves only
-`/health`, `/healthz`, `/readyz`).
+Ports: health `8087` (`HEALTH_PORT`), gRPC `50057` (`GRPC_PORT`,
+`platform.v1.InventoryService` from `contracts/inventory.proto`,
+vendored from master — see `contracts/README.md`). The HTTP server
+serves only `/health`, `/healthz`, `/readyz`. Postgres mode also needs
+`migrations/002_reservation_idempotency.sql`.
+
+## gRPC + events
+- Caller identity via metadata: `x-user-id`, `x-permissions`
+  (comma-separated), `x-store-ids`, `x-roles`. Seller operations
+  (list/adjust/movements/low-stock) require the store in `x-store-ids`
+  plus `inventory:read`/`inventory:adjust` (admin/super_admin bypass
+  store scope). Reserve/release/confirm are internal order-service
+  calls: a permission set, when sent, must contain `inventory:reserve`.
+- `ReserveStock` is all-or-nothing across items and idempotent on
+  `idempotency_key`. Release/confirm accept a `reservation_id` (domain
+  semantics: unknown = NOT_FOUND, already-final = FAILED_PRECONDITION)
+  or an `order_id` (release is idempotent incl. unknown orders; confirm
+  replays safely). A positive first `AdjustStock` creates the stock
+  record (there is no CreateStock rpc).
+- Events: `stock.reserved` / `stock.released` / `stock.confirmed` /
+  `stock.low` to RabbitMQ topic exchange `platform.events` (routing key
+  = event type, persistent, envelope
+  `{eventId,eventType,occurredAt,version,producer,payload}` matching the
+  master event schemas). Postgres mode publishes via the transactional
+  outbox relay (`OUTBOX_POLL_MS`, default 2000); in-memory mode
+  publishes directly. With `RABBITMQ_URL` unset, events are logged and
+  dropped and the service still boots.
+- Consumer (only when `RABBITMQ_URL` is set): durable queue
+  `inventory-service.order-events` bound to `order.status_changed`;
+  a cancelled order releases its active reservations (idempotent).
 
 ## Rules
 - Parameterized SQL only (`$1` placeholders).

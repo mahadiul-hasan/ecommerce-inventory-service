@@ -24,6 +24,9 @@ import {
   type MovementFilter,
   type ReservationResult,
   type ReserveInput,
+  type ReserveManyInput,
+  type ReserveManyResult,
+  type StockListFilter,
   type ReturnStockInput,
   type StockChangeResult,
   type StockKey,
@@ -215,13 +218,46 @@ export class PostgresInventoryRepository implements InventoryStore {
     return rows[0] ? toStockItem(rows[0] as Row) : null;
   }
 
-  async listStockByStore(storeId: string, limit: number, offset: number): Promise<StockItem[]> {
+  private stockFilterSql(
+    storeId: string,
+    filter?: StockListFilter,
+  ): { where: string; params: unknown[] } {
+    const conditions = ["store_id = $1"];
+    const params: unknown[] = [storeId];
+    if (filter?.search) {
+      params.push(`%${filter.search}%`);
+      conditions.push(`product_id::text ILIKE $${params.length}`);
+    }
+    if (filter?.onlyLowStock) {
+      conditions.push("on_hand - reserved <= low_stock_threshold");
+    }
+    return { where: conditions.join(" AND "), params };
+  }
+
+  async listStockByStore(
+    storeId: string,
+    limit: number,
+    offset: number,
+    filter?: StockListFilter,
+  ): Promise<StockItem[]> {
+    const { where, params } = this.stockFilterSql(storeId, filter);
+    params.push(Math.min(limit, 100), Math.max(offset, 0));
     const { rows } = await this.pool.query(
       `SELECT ${STOCK_COLUMNS} FROM stock_items
-        WHERE store_id = $1 ORDER BY created_at ASC LIMIT $2 OFFSET $3`,
-      [storeId, Math.min(limit, 50), Math.max(offset, 0)],
+        WHERE ${where} ORDER BY created_at ASC
+        LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params,
     );
     return rows.map((r) => toStockItem(r as Row));
+  }
+
+  async countStockByStore(storeId: string, filter?: StockListFilter): Promise<number> {
+    const { where, params } = this.stockFilterSql(storeId, filter);
+    const { rows } = await this.pool.query(
+      `SELECT count(*)::int AS total FROM stock_items WHERE ${where}`,
+      params,
+    );
+    return Number((rows[0] as Row).total);
   }
 
   async listLowStock(storeId?: string): Promise<StockItem[]> {
@@ -383,6 +419,7 @@ export class PostgresInventoryRepository implements InventoryStore {
       payload: {
         ...stockEventPayload(after),
         reservationId: reservation.id,
+        orderId: reservation.orderId,
         quantity: reservation.quantity,
         reason,
       },
@@ -537,7 +574,11 @@ export class PostgresInventoryRepository implements InventoryStore {
       params.push(filter.variantId);
       conditions.push(`variant_id IS NOT DISTINCT FROM $${params.length}::uuid`);
     }
-    params.push(Math.min(filter.limit, 50), Math.max(filter.offset, 0));
+    if (filter.type !== undefined) {
+      params.push(filter.type);
+      conditions.push(`type = $${params.length}`);
+    }
+    params.push(Math.min(filter.limit, 100), Math.max(filter.offset, 0));
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const { rows } = await this.pool.query(
       `SELECT ${MOVEMENT_COLUMNS} FROM stock_movements
@@ -547,6 +588,284 @@ export class PostgresInventoryRepository implements InventoryStore {
       params,
     );
     return rows.map((r) => toMovement(r as Row));
+  }
+
+  async countMovements(filter: MovementFilter): Promise<number> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (filter.storeId !== undefined) {
+      params.push(filter.storeId);
+      conditions.push(`store_id = $${params.length}`);
+    }
+    if (filter.productId !== undefined) {
+      params.push(filter.productId);
+      conditions.push(`product_id = $${params.length}`);
+    }
+    if (filter.variantId !== undefined) {
+      params.push(filter.variantId);
+      conditions.push(`variant_id IS NOT DISTINCT FROM $${params.length}::uuid`);
+    }
+    if (filter.type !== undefined) {
+      params.push(filter.type);
+      conditions.push(`type = $${params.length}`);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const { rows } = await this.pool.query(
+      `SELECT count(*)::int AS total FROM stock_movements ${where}`,
+      params,
+    );
+    return Number((rows[0] as Row).total);
+  }
+
+  /**
+   * All-or-nothing multi-item reserve in ONE transaction. Stock rows are
+   * locked in a deterministic order (deadlock avoidance) and each line
+   * still goes through the conditional UPDATE guard, so concurrent
+   * checkouts can never oversell. Requires migration 002 (idempotency_key).
+   */
+  async reserveMany(input: ReserveManyInput, now: Date): Promise<ReserveManyResult> {
+    if (input.items.length === 0) {
+      throw new InventoryError("INVALID_QUANTITY", "At least one item is required");
+    }
+    // Aggregate duplicate lines for the same stock item.
+    const aggregated = new Map<string, StockKey & { quantity: number }>();
+    for (const item of input.items) {
+      assertValidQuantity(item.quantity);
+      const key = `${item.storeId}|${item.productId}|${item.variantId ?? ""}`;
+      const prev = aggregated.get(key);
+      if (prev) prev.quantity += item.quantity;
+      else aggregated.set(key, { ...item, variantId: item.variantId ?? null });
+    }
+    const lines = [...aggregated.values()].sort((a, b) =>
+      `${a.storeId}|${a.productId}|${a.variantId ?? ""}`.localeCompare(
+        `${b.storeId}|${b.productId}|${b.variantId ?? ""}`,
+      ),
+    );
+    return this.tx(async (client) => {
+      if (input.idempotencyKey) {
+        // Serialize concurrent replays of the same key.
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+          input.idempotencyKey,
+        ]);
+        const { rows } = await client.query(
+          `SELECT ${RESERVATION_COLUMNS} FROM reservations
+            WHERE idempotency_key = $1 ORDER BY created_at ASC, id ASC`,
+          [input.idempotencyKey],
+        );
+        if (rows.length > 0) {
+          const existing = rows.map((r) => toReservation(r as Row));
+          if (existing.some((r) => r.orderId !== input.orderId)) {
+            throw new InventoryError(
+              "RESERVATION_NOT_ACTIVE",
+              "Idempotency key was already used for a different order",
+            );
+          }
+          return { reservations: existing, replayed: true };
+        }
+      }
+      // Lock + validate every line before mutating anything.
+      const befores: StockItem[] = [];
+      for (const line of lines) {
+        const before = await this.selectStockForUpdate(client, line);
+        if (before.onHand - before.reserved < line.quantity) {
+          throw new InventoryError(
+            "INSUFFICIENT_STOCK",
+            `Requested ${line.quantity} of product ${line.productId} but only ` +
+              `${before.onHand - before.reserved} available in store ${line.storeId}`,
+          );
+        }
+        befores.push(before);
+      }
+      const reservations: Reservation[] = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!;
+        const before = befores[i]!;
+        const { rows } = await client.query(
+          `UPDATE stock_items
+              SET reserved = reserved + $2, updated_at = $3
+            WHERE id = $1 AND on_hand - reserved >= $2
+            RETURNING ${STOCK_COLUMNS}`,
+          [before.id, line.quantity, now],
+        );
+        if (!rows[0]) {
+          throw new InventoryError(
+            "INSUFFICIENT_STOCK",
+            `Requested ${line.quantity} but stock changed concurrently`,
+          );
+        }
+        const after = toStockItem(rows[0] as Row);
+        const reservation: Reservation = {
+          id: randomUUID(),
+          stockItemId: after.id,
+          storeId: after.storeId,
+          productId: after.productId,
+          variantId: after.variantId,
+          quantity: line.quantity,
+          status: "active",
+          orderId: input.orderId,
+          expiresAt: new Date(now.getTime() + input.ttlMs),
+          createdAt: now,
+          updatedAt: now,
+        };
+        await client.query(
+          `INSERT INTO reservations
+             (id, stock_item_id, store_id, product_id, variant_id, quantity,
+              status, order_id, expires_at, created_at, updated_at, idempotency_key)
+           VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $9, $10)`,
+          [
+            reservation.id, reservation.stockItemId, reservation.storeId,
+            reservation.productId, reservation.variantId, reservation.quantity,
+            reservation.orderId, reservation.expiresAt, now,
+            input.idempotencyKey ?? null,
+          ],
+        );
+        await insertMovement(
+          client,
+          buildMovement(before, after, "reserve", line.quantity,
+            "reservation_created", input.actorId, reservation.id, now),
+        );
+        await publishEvent(client, {
+          type: "stock.reserved",
+          aggregateId: after.id,
+          payload: {
+            ...stockEventPayload(after),
+            reservationId: reservation.id,
+            quantity: line.quantity,
+            orderId: reservation.orderId,
+            expiresAt: reservation.expiresAt.toISOString(),
+          },
+        });
+        const low = lowStockEvent(before, after);
+        if (low) await publishEvent(client, low);
+        reservations.push(reservation);
+      }
+      return { reservations, replayed: false };
+    });
+  }
+
+  async listReservationsByOrder(orderId: string): Promise<Reservation[]> {
+    const { rows } = await this.pool.query(
+      `SELECT ${RESERVATION_COLUMNS} FROM reservations
+        WHERE order_id = $1 ORDER BY created_at ASC, id ASC`,
+      [orderId],
+    );
+    return rows.map((r) => toReservation(r as Row));
+  }
+
+  private async selectReservationsByOrderForUpdate(
+    client: pg.PoolClient,
+    orderId: string,
+  ): Promise<Reservation[]> {
+    const { rows } = await client.query(
+      `SELECT ${RESERVATION_COLUMNS} FROM reservations
+        WHERE order_id = $1 ORDER BY stock_item_id ASC, created_at ASC, id ASC
+        FOR UPDATE`,
+      [orderId],
+    );
+    return rows.map((r) => toReservation(r as Row));
+  }
+
+  async releaseReservationsByOrder(
+    orderId: string,
+    reason: string,
+    actorId: string,
+    now: Date,
+  ): Promise<Reservation[]> {
+    return this.tx(async (client) => {
+      const all = await this.selectReservationsByOrderForUpdate(client, orderId);
+      const released: Reservation[] = [];
+      for (const reservation of all) {
+        if (reservation.status !== "active") continue; // idempotent skip
+        const expired = isReservationExpired(reservation, now);
+        const result = await this.releaseInTx(
+          client,
+          reservation,
+          expired ? "expired" : "released",
+          expired ? "reservation_expired" : reason,
+          actorId,
+          now,
+        );
+        released.push(result.reservation);
+      }
+      return released;
+    });
+  }
+
+  async confirmReservationsByOrder(
+    orderId: string,
+    actorId: string,
+    now: Date,
+  ): Promise<Reservation[]> {
+    let expiredFound = false;
+    const result = await this.tx(async (client) => {
+      const all = await this.selectReservationsByOrderForUpdate(client, orderId);
+      if (all.length === 0) {
+        throw new InventoryError("RESERVATION_NOT_FOUND", "No reservations for this order");
+      }
+      if (all.every((r) => r.status === "confirmed")) return all; // replay
+      const blocked = all.find((r) => r.status === "released" || r.status === "expired");
+      if (blocked) {
+        throw new InventoryError(
+          "RESERVATION_NOT_ACTIVE",
+          `Reservation is ${blocked.status}, cannot confirm`,
+        );
+      }
+      // Pre-scan expiry: auto-release expired holds, confirm nothing.
+      const expiredActive = all.filter(
+        (r) => r.status === "active" && isReservationExpired(r, now),
+      );
+      if (expiredActive.length > 0) {
+        expiredFound = true;
+        for (const reservation of expiredActive) {
+          await this.releaseInTx(client, reservation, "expired", "reservation_expired", actorId, now);
+        }
+        return [];
+      }
+      const confirmed: Reservation[] = [];
+      for (const reservation of all) {
+        if (reservation.status === "confirmed") {
+          confirmed.push(reservation);
+          continue;
+        }
+        const { rows } = await client.query(
+          `SELECT ${STOCK_COLUMNS} FROM stock_items WHERE id = $1 FOR UPDATE`,
+          [reservation.stockItemId],
+        );
+        const before = toStockItem(rows[0] as Row);
+        const after = applyConfirm(before, reservation.quantity, now);
+        await this.writeCounters(client, after);
+        await client.query(
+          `UPDATE reservations SET status = 'confirmed', updated_at = $2 WHERE id = $1`,
+          [reservation.id, now],
+        );
+        await insertMovement(
+          client,
+          buildMovement(before, after, "confirm", reservation.quantity,
+            "reservation_confirmed", actorId, reservation.id, now),
+        );
+        await publishEvent(client, {
+          type: "stock.confirmed",
+          aggregateId: after.id,
+          payload: {
+            ...stockEventPayload(after),
+            reservationId: reservation.id,
+            quantity: reservation.quantity,
+            orderId: reservation.orderId,
+          },
+        });
+        const low = lowStockEvent(before, after);
+        if (low) await publishEvent(client, low);
+        confirmed.push({ ...reservation, status: "confirmed" as const, updatedAt: now });
+      }
+      return confirmed;
+    });
+    if (expiredFound) {
+      throw new InventoryError(
+        "RESERVATION_EXPIRED",
+        "Reservation already expired and was auto-released",
+      );
+    }
+    return result;
   }
 
   async ping(): Promise<void> {

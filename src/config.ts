@@ -12,6 +12,8 @@ export interface Config {
   port: number;
   grpcPort: number;
   databaseUrl: string | null;
+  rabbitmqUrl: string | null;
+  outboxPollMs: number;
   storageMode: StorageMode;
   reservationTtlMs: number;
   defaultLowStockThreshold: number;
@@ -34,6 +36,8 @@ export function loadConfig(serviceName: string, defaultPort: number, defaultGrpc
     port: Number(process.env.HEALTH_PORT ?? process.env.PORT ?? defaultPort),
     grpcPort: Number(process.env.GRPC_PORT ?? defaultGrpcPort),
     databaseUrl,
+    rabbitmqUrl: process.env.RABBITMQ_URL || null,
+    outboxPollMs: Math.floor(positiveNumber("OUTBOX_POLL_MS", 2000)),
     storageMode: databaseUrl ? "postgres" : "memory",
     reservationTtlMs: positiveNumber("RESERVATION_TTL_MINUTES", 15) * 60 * 1000,
     defaultLowStockThreshold: Math.floor(positiveNumber("DEFAULT_LOW_STOCK_THRESHOLD", 5)),

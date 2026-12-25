@@ -13,8 +13,10 @@ import type {
   InventoryStore,
   MovementFilter,
   ReservationResult,
+  ReserveManyResult,
   StockChangeResult,
   StockKey,
+  StockListFilter,
 } from "../repository/inventory-store.js";
 
 // Application service: seller-facing operations are store-scope checked
@@ -115,6 +117,50 @@ export class InventoryService {
     return this.store.listMovements(filter);
   }
 
+  /** Paged seller stock list (ListStock rpc). */
+  async listStockPage(
+    actor: SellerActor,
+    storeId: string,
+    limit: number,
+    offset: number,
+    filter?: StockListFilter,
+  ): Promise<{ items: StockItem[]; total: number }> {
+    assertStoreScope(actor.memberships, storeId, "inventory:read");
+    const [items, total] = await Promise.all([
+      this.store.listStockByStore(storeId, limit, offset, filter),
+      this.store.countStockByStore(storeId, filter),
+    ]);
+    return { items, total };
+  }
+
+  /** Paged low-stock list (ListLowStock rpc). */
+  async listLowStockPage(
+    actor: SellerActor,
+    storeId: string,
+    limit: number,
+    offset: number,
+  ): Promise<{ items: StockItem[]; total: number }> {
+    assertStoreScope(actor.memberships, storeId, "inventory:read");
+    const all = await this.store.listLowStock(storeId);
+    return { items: all.slice(offset, offset + limit), total: all.length };
+  }
+
+  /** Paged movement ledger (ListStockMovements rpc). */
+  async listMovementsPage(
+    actor: SellerActor,
+    filter: MovementFilter,
+  ): Promise<{ movements: StockMovement[]; total: number }> {
+    if (!filter.storeId) {
+      throw new InventoryError("STOCK_NOT_FOUND", "storeId is required to list movements");
+    }
+    assertStoreScope(actor.memberships, filter.storeId, "inventory:read");
+    const [movements, total] = await Promise.all([
+      this.store.listMovements(filter),
+      this.store.countMovements(filter),
+    ]);
+    return { movements, total };
+  }
+
   // --- Internal (order-service / gateway; no seller membership) ---
 
   /** Availability for product pages and checkout pre-checks. */
@@ -157,6 +203,52 @@ export class InventoryService {
 
   async confirmReservation(reservationId: string): Promise<ReservationResult> {
     return this.store.confirmReservation(reservationId, "order-service", this.clock());
+  }
+
+  /** Full stock record for GetStock; null when no record exists. */
+  async getStockItem(key: StockKey): Promise<StockItem | null> {
+    return this.store.getStock(key);
+  }
+
+  /**
+   * All-or-nothing multi-item reserve for one order (ReserveStock rpc).
+   * Idempotent on idempotencyKey: a replay returns the original
+   * reservations without holding stock twice.
+   */
+  async reserveMany(input: {
+    orderId: string;
+    items: Array<StockKey & { quantity: number }>;
+    ttlMs?: number;
+    idempotencyKey?: string | null;
+  }): Promise<ReserveManyResult> {
+    return this.store.reserveMany(
+      {
+        orderId: input.orderId,
+        items: input.items,
+        ttlMs: input.ttlMs ?? this.opts.reservationTtlMs,
+        idempotencyKey: input.idempotencyKey ?? null,
+        actorId: "order-service",
+      },
+      this.clock(),
+    );
+  }
+
+  /** Release every active reservation for an order; idempotent. */
+  async releaseReservationsByOrder(
+    orderId: string,
+    reason = "order_cancelled",
+  ): Promise<Reservation[]> {
+    return this.store.releaseReservationsByOrder(
+      orderId,
+      reason,
+      "order-service",
+      this.clock(),
+    );
+  }
+
+  /** Confirm every active reservation for an order; replay-safe. */
+  async confirmReservationsByOrder(orderId: string): Promise<Reservation[]> {
+    return this.store.confirmReservationsByOrder(orderId, "order-service", this.clock());
   }
 
   async getReservation(reservationId: string): Promise<Reservation | null> {
